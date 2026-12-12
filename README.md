@@ -91,6 +91,32 @@ Not post-quantum yet: Plain DNS on port 53, and Peyk's own queries to authoritat
 
 If you need those, use Unbound or Knot Resolver.
 
+## Standards and interoperability
+
+Peyk implements the recursive-resolver subset of DNS. The following map
+identifies the protocol behavior it implements or relies on; it is not a
+claim of exhaustive RFC conformance or certification.
+
+| Area | IETF references | Peyk scope |
+|---|---|---|
+| DNS resolution and wire format | [RFC 1034](https://www.rfc-editor.org/info/rfc1034), [RFC 1035](https://www.rfc-editor.org/info/rfc1035), [RFC 2181](https://www.rfc-editor.org/info/rfc2181) | Iterative resolution, referrals, CNAMEs, messages and RRsets |
+| Cache behavior | [RFC 2308](https://www.rfc-editor.org/info/rfc2308), [RFC 8767](https://www.rfc-editor.org/info/rfc8767) | Negative caching and configurable serve-stale |
+| DNS transport | [RFC 6891](https://www.rfc-editor.org/info/rfc6891), [RFC 7766](https://www.rfc-editor.org/info/rfc7766) | EDNS0, UDP and TCP |
+| Query privacy | [RFC 9156](https://www.rfc-editor.org/info/rfc9156) | QNAME minimisation |
+| DNS cookies | [RFC 7873](https://www.rfc-editor.org/info/rfc7873), [RFC 9018](https://www.rfc-editor.org/info/rfc9018) | Client and server cookie support |
+| DNSSEC | [RFC 4033](https://www.rfc-editor.org/info/rfc4033), [RFC 4034](https://www.rfc-editor.org/info/rfc4034), [RFC 4035](https://www.rfc-editor.org/info/rfc4035), [RFC 5155](https://www.rfc-editor.org/info/rfc5155) | Optional validation, including NSEC and NSEC3 |
+| DNSSEC operational guidance | [RFC 7646](https://www.rfc-editor.org/info/rfc7646), [RFC 9364](https://www.rfc-editor.org/info/rfc9364) | Negative trust anchors and DNSSEC best current practice |
+| Extended errors | [RFC 8914](https://www.rfc-editor.org/info/rfc8914) | Extended DNS Errors for validation failures |
+| Encrypted client transport | [RFC 7858](https://www.rfc-editor.org/info/rfc7858), [RFC 8484](https://www.rfc-editor.org/info/rfc8484), [RFC 8446](https://www.rfc-editor.org/info/rfc8446) | DNS over TLS and HTTPS using TLS 1.3 |
+
+Encrypted client transport does not imply encrypted upstream queries or
+post-quantum DNSSEC signatures. DNSSEC signing, authoritative zones and
+DNS over QUIC are outside the current scope.
+
+The [Test](#test) section describes existing test coverage. Consult the
+linked RFCs, their updates and errata when assessing interoperability;
+passing these tests is not an independent conformance assessment.
+
 ## Build
 
     CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o peyk .
