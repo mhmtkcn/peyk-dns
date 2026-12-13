@@ -1,0 +1,32 @@
+name: peyk
+arch: ${ARCH}
+platform: linux
+version: ${VERSION}
+release: 1
+vendor: Mehmet Akcin
+homepage: https://github.com/mhmtkcn/peyk-dns
+maintainer: Mehmet Akcin <mhmtkcn@users.noreply.github.com>
+description: Recursive-only DNS resolver with DNSSEC validation and encrypted DNS.
+license: BSD-3-Clause
+section: net
+contents:
+  - src: unpacked/peyk
+    dst: /usr/bin/peyk
+    file_info:
+      mode: 0755
+  - src: packaging/peyk.service
+    dst: /usr/lib/systemd/system/peyk.service
+  - src: peyk.conf
+    dst: /etc/peyk/peyk.conf
+    type: config|noreplace
+  - src: man/peyk.8
+    dst: /usr/share/man/man8/peyk.8
+  - src: LICENSE
+    dst: /usr/share/doc/peyk/copyright
+  - src: README.md
+    dst: /usr/share/doc/peyk/README.md
+  - src: CHANGELOG.md
+    dst: /usr/share/doc/peyk/CHANGELOG.md
+scripts:
+  postinstall: packaging/postinstall.sh
+  postremove: packaging/postremove.sh
