@@ -1,0 +1,32 @@
+use peyk::cache::{Cache, Entry};
+use peyk::dns::{Rr, TYPE_A, must_name};
+
+#[test]
+fn cache_round_trip_delete_and_flush() {
+    let cache = Cache::new(16, 0);
+    let name = must_name("example.test");
+    let rr = Rr {
+        name: name.clone(),
+        typ: TYPE_A,
+        class: 1,
+        ttl: 60,
+        data: vec![192, 0, 2, 1],
+        target: None,
+    };
+    let put = || {
+        let entry = Entry::new_positive(vec![rr.clone()], vec![], vec![]);
+        cache.put(name.clone(), TYPE_A, entry, 60);
+    };
+    put();
+    let mut hit = cache.get(&name, TYPE_A).unwrap();
+    assert_eq!(hit.rrs.len(), 1);
+    assert_eq!(hit.rrs[0].name, name);
+    assert!((1..=60).contains(&hit.rrs[0].ttl));
+    hit.rrs[0].ttl = 1;
+    assert_eq!(hit.orig.rrs[0].ttl, 60);
+    cache.del(&name, TYPE_A);
+    assert!(cache.get(&name, TYPE_A).is_none());
+    put();
+    assert_eq!(cache.flush(), 1);
+    assert!(cache.get(&name, TYPE_A).is_none());
+}
