@@ -11,6 +11,11 @@ question, he ran the route and came back with the answer. Its sibling,
 [Ferman DNS](https://github.com/mhmtkcn/ferman-dns), is the authoritative
 server that issues the answers.
 
+> **Before production use.** Use this software at your own risk. We
+> recommend testing each release in a staging environment that mirrors
+> production. In particular, verify recursion limits, access controls and
+> DNSSEC validation.
+
 ## Post-quantum status
 
 **Post-quantum ready for client connections.** DNS over TLS and DNS over HTTPS use TLS 1.3 with the hybrid X25519 + ML-KEM-768 key exchange by default; `-pq-only` refuses clients without it.
