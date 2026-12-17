@@ -10,6 +10,7 @@ import (
 	"net"
 	"net/http"
 	"net/netip"
+	"sync"
 	"sync/atomic"
 	"time"
 )
@@ -117,7 +118,20 @@ func (r *resolver) serveDoH(l net.Listener, pqOnly bool) {
 
 // aclListener drops connections from clients outside the allow list before
 // any TLS work is done for them.
+var dohConnSlots = make(chan struct{}, 512)
+var dohRequestSlots = make(chan struct{}, 256)
+
 type aclListener struct{ net.Listener }
+type dohConn struct {
+	net.Conn
+	once sync.Once
+}
+
+func (c *dohConn) Close() error {
+	err := c.Conn.Close()
+	c.once.Do(func() { <-dohConnSlots })
+	return err
+}
 
 func (l *aclListener) Accept() (net.Conn, error) {
 	for {
@@ -127,13 +141,24 @@ func (l *aclListener) Accept() (net.Conn, error) {
 		}
 		ap, _ := netip.ParseAddrPort(c.RemoteAddr().String())
 		if clients.Load().allows(ap.Addr()) {
-			return c, nil
+			select {
+			case dohConnSlots <- struct{}{}:
+				return &dohConn{Conn: c}, nil
+			default:
+			}
 		}
 		c.Close()
 	}
 }
 
 func (r *resolver) dohHandler(w http.ResponseWriter, req *http.Request) {
+	select {
+	case dohRequestSlots <- struct{}{}:
+		defer func() { <-dohRequestSlots }()
+	default:
+		http.Error(w, "DNS over HTTPS busy", http.StatusServiceUnavailable)
+		return
+	}
 	if req.TLS != nil {
 		countGroup(*req.TLS)
 	}
