@@ -232,9 +232,13 @@ pub async fn serve_doh(r: Arc<Resolver>, listener: TcpListener, pq_only: bool) {
         if !r.clients.load().allows(peer.ip()) {
             continue;
         }
+        let Ok(permit) = Arc::clone(&r.tcp_slots).try_acquire_owned() else {
+            continue;
+        };
         let res = Arc::clone(&r);
         let acc = acceptor.clone();
         tokio::spawn(async move {
+            let _permit = permit;
             let Ok(Ok(tls_stream)) = timeout(Duration::from_secs(10), acc.accept(stream)).await
             else {
                 return;
@@ -258,9 +262,10 @@ pub async fn serve_doh(r: Arc<Resolver>, listener: TcpListener, pq_only: bool) {
             builder
                 .http2()
                 .timer(TokioTimer::new())
+                .max_concurrent_streams(32)
                 .keep_alive_interval(Some(Duration::from_secs(30)))
                 .keep_alive_timeout(Duration::from_secs(20));
-            let _ = builder.serve_connection(io, svc).await;
+            let _ = timeout(Duration::from_secs(120), builder.serve_connection(io, svc)).await;
         });
     }
 }
@@ -279,6 +284,9 @@ async fn doh_handler(
     client: IpAddr,
     is_pq: bool,
 ) -> Response<Full<Bytes>> {
+    let Ok(_permit) = Arc::clone(&r.doh_slots).try_acquire_owned() else {
+        return text_response(StatusCode::SERVICE_UNAVAILABLE, "DNS over HTTPS busy");
+    };
     r.tls.record_group(is_pq);
     if req.uri().path() != "/dns-query" {
         return text_response(StatusCode::NOT_FOUND, "404 page not found");
@@ -316,7 +324,8 @@ async fn doh_handler(
                 );
             }
             let limited = Limited::new(req.into_body(), 65536);
-            let Ok(collected) = limited.collect().await else {
+            let Ok(Ok(collected)) = timeout(Duration::from_secs(10), limited.collect()).await
+            else {
                 return text_response(StatusCode::BAD_REQUEST, "bad request body");
             };
             let b = collected.to_bytes();

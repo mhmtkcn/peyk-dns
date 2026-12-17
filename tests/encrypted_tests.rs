@@ -282,6 +282,22 @@ async fn test_doh() {
     let body = resp.into_body().collect().await.unwrap().to_bytes();
     assert_answers_localhost(&body);
 
+    // Admission must fail closed while the request budget is exhausted.
+    let permits = r.doh_slots.available_permits();
+    let held = r
+        .doh_slots
+        .clone()
+        .acquire_many_owned(permits as u32)
+        .await
+        .unwrap();
+    let req = Request::builder()
+        .uri(format!("https://{addr}/dns-query?dns={encoded}"))
+        .body(Full::new(Bytes::new()))
+        .unwrap();
+    let resp = sender.send_request(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+    drop(held);
+
     // Negative HTTP checks
     let bad_cases = [
         (

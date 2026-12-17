@@ -109,6 +109,7 @@ pub struct Resolver {
 
     pub udp_slots: Arc<Semaphore>,
     pub tcp_slots: Arc<Semaphore>,
+    pub doh_slots: Arc<Semaphore>,
 
     pub n_queries: AtomicU64,
     pub n_hits: AtomicU64,
@@ -184,6 +185,7 @@ impl Resolver {
             dnssec,
             udp_slots: Arc::new(Semaphore::new(MAX_INFLIGHT)),
             tcp_slots: Arc::new(Semaphore::new(MAX_TCP_INFLIGHT)),
+            doh_slots: Arc::new(Semaphore::new(MAX_INFLIGHT)),
             n_queries: AtomicU64::new(0),
             n_hits: AtomicU64::new(0),
             n_upstream: AtomicU64::new(0),
