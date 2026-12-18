@@ -36,3 +36,35 @@ fn cache_round_trip_delete_and_flush() {
     assert_eq!(cache.flush(), 1);
     assert!(cache.get(&name, TYPE_A).is_none());
 }
+
+#[test]
+fn cache_capacity_is_enforced_and_resize_trims() {
+    let cache = Cache::new(2, 0);
+    for i in 0..8 {
+        cache.put(
+            must_name(&format!("n{i}.test")),
+            TYPE_A,
+            Entry::new_positive(vec![], vec![], vec![]),
+            60,
+        );
+        assert!(cache.len() <= 2);
+    }
+    assert_eq!(cache.len(), 2);
+    cache.put(
+        must_name("n7.test"),
+        TYPE_A,
+        Entry::new_positive(vec![], vec![], vec![]),
+        60,
+    );
+    assert_eq!(cache.len(), 2);
+    cache.set_max(1);
+    assert_eq!(cache.len(), 1);
+    cache.set_max(0);
+    cache.put(
+        must_name("disabled.test"),
+        TYPE_A,
+        Entry::new_positive(vec![], vec![], vec![]),
+        60,
+    );
+    assert!(cache.is_empty());
+}
