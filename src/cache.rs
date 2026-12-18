@@ -177,25 +177,26 @@ impl Cache {
         entry.ttl = ttl;
         let arc_entry = Arc::new(entry);
 
-        let max = self.max.load(Ordering::Relaxed);
         let mut guard = self.m.write().unwrap();
-        if guard.len() >= max {
-            let mut to_drop = Vec::new();
-            let mut seen = 0usize;
-            for (k, v) in guard.iter() {
-                seen += 1;
-                if v.exp + self.stale_secs <= now || (to_drop.is_empty() && seen > 200) {
-                    to_drop.push(k.clone());
-                }
-                if seen > 256 {
-                    break;
-                }
-            }
-            for k in to_drop {
-                guard.remove(&k);
+        let max = self.max.load(Ordering::Relaxed);
+        if max == 0 {
+            return;
+        }
+        let key = CacheKey { name: n, typ: t };
+        if guard.len() >= max && !guard.contains_key(&key) {
+            // Prefer an expired entry, but always make room for a new key.
+            let victim = guard
+                .iter()
+                .take(256)
+                .find(|(_, v)| v.exp + self.stale_secs <= now)
+                .map(|(k, _)| k)
+                .or_else(|| guard.keys().next())
+                .cloned();
+            if let Some(victim) = victim {
+                guard.remove(&victim);
             }
         }
-        guard.insert(CacheKey { name: n, typ: t }, arc_entry);
+        guard.insert(key, arc_entry);
     }
 
     pub fn del(&self, n: &DnsName, t: u16) {
@@ -207,7 +208,13 @@ impl Cache {
     }
 
     pub fn set_max(&self, n: usize) {
+        let mut guard = self.m.write().unwrap();
         self.max.store(n, Ordering::Relaxed);
+        let excess = guard.len().saturating_sub(n);
+        let victims: Vec<_> = guard.keys().take(excess).cloned().collect();
+        for key in victims {
+            guard.remove(&key);
+        }
     }
 
     pub fn flush(&self) -> usize {
