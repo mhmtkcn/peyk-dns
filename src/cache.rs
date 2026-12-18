@@ -81,22 +81,17 @@ impl Entry {
     }
 
     pub fn copy_out(self: &Arc<Self>, ttl: u32) -> CachedEntry {
-        let mut rrs = self.rrs.clone();
-        for r in &mut rrs {
-            r.ttl = ttl;
-        }
-        let mut sigs = self.sigs.clone();
-        for r in &mut sigs {
-            r.ttl = ttl;
-        }
-        let mut proof = self.proof.clone();
-        for r in &mut proof {
-            r.ttl = ttl;
-        }
+        let with_ttl = |records: &[Rr]| {
+            let mut records = records.to_vec();
+            for record in &mut records {
+                record.ttl = ttl;
+            }
+            records
+        };
         CachedEntry {
-            rrs,
-            sigs,
-            proof,
+            rrs: with_ttl(&self.rrs),
+            sigs: with_ttl(&self.sigs),
+            proof: with_ttl(&self.proof),
             neg: self.neg,
             rcode: self.rcode,
             orig: Arc::clone(self),
