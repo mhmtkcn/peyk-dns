@@ -4,7 +4,9 @@ All notable changes to Peyk DNS are listed here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions
 follow [Semantic Versioning](https://semver.org/).
 
-## [Unreleased]
+## [0.7.1] - 2026-12-19
+
+Upgrading is recommended: the problems under Security are in 0.7.0 too.
 
 ### Security
 - A referral keeps at most 20 name servers and 8 addresses for each; Peyk collects at most 64 addresses before choosing which servers to ask. A hostile referral could make every query below it copy millions of addresses
@@ -15,6 +17,14 @@ follow [Semantic Versioning](https://semver.org/).
 - Data that fails DNSSEC validation, DNSKEY and DS sets included, is cached for 60 seconds at most
 - A delegation expires no later than the one it was learned through, so a domain removed from its parent zone cannot stay reachable by delegating ever deeper subdomains
 - When a server that has given Peyk a cookie replies over UDP without one, Peyk asks again over TCP
+
+### Changed
+- Peyk is now written in Rust. Flags, `peyk.conf` and the systemd unit stay the same
+- A DNS over HTTPS connection carries at most 32 requests at once and is closed after two minutes
+
+### Added
+- A Docker image, `ghcr.io/mhmtkcn/peyk-dns`
+- `-healthcheck ADDR` sends a probe to a running Peyk and exits 0 if it answers
 
 ## [0.7.0] - 2026-12-05
 
@@ -92,6 +102,7 @@ First release.
 - Local answers for localhost; private reverse zones, .onion and .invalid never leave the host
 - `-version` flag, hardened systemd unit, man page, and .deb and .rpm packages
 
+[0.7.1]: https://github.com/mhmtkcn/peyk-dns/releases/tag/v0.7.1
 [0.7.0]: https://github.com/mhmtkcn/peyk-dns/releases/tag/v0.7.0
 [0.6.0]: https://github.com/mhmtkcn/peyk-dns/releases/tag/v0.6.0
 [0.5.0]: https://github.com/mhmtkcn/peyk-dns/releases/tag/v0.5.0

@@ -532,7 +532,7 @@ dependencies = [
 
 [[package]]
 name = "peyk"
-version = "0.7.0"
+version = "0.7.1"
 dependencies = [
  "arc-swap",
  "aws-lc-rs",
