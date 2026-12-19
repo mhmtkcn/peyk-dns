@@ -108,7 +108,9 @@ Read flags from this file, one per line, without the leading dash
 command line add to these. Reread on SIGHUP.
 .TP
 .BI \-cache " n"
-Maximum number of cached record sets. Default: 200000.
+Maximum number of cached record sets. Default: 200000. The cache is also
+limited to 1 KiB per set on average, and the caches for delegations, glue
+and failures to a quarter of the size each.
 .TP
 .B \-4
 Query upstream servers over IPv4 only.

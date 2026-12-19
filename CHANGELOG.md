@@ -4,6 +4,18 @@ All notable changes to Peyk DNS are listed here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions
 follow [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Security
+- A referral keeps at most 20 name servers and 8 addresses for each; Peyk collects at most 64 addresses before choosing which servers to ask. A hostile referral could make every query below it copy millions of addresses
+- The caches are bounded in bytes (1 KiB per configured entry, at least 1 MiB) as well as in entries. A record set over 256 KiB is answered but not cached, and entries too old to serve even as stale answers are dropped every five minutes
+- An NSEC or NSEC3 record expanded from a wildcard is no longer accepted as a denial for the name it was expanded to
+- An invalid signature placed first in a reply can no longer hide that the answer came from a wildcard and needs a proof
+- A denial that rests on an NSEC3 opt-out span is insecure, so it no longer gets AD (RFC 5155 section 9.2)
+- Data that fails DNSSEC validation, DNSKEY and DS sets included, is cached for 60 seconds at most
+- A delegation expires no later than the one it was learned through, so a domain removed from its parent zone cannot stay reachable by delegating ever deeper subdomains
+- When a server that has given Peyk a cookie replies over UDP without one, Peyk asks again over TCP
+
 ## [0.7.0] - 2026-12-05
 
 ### Added

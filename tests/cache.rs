@@ -68,3 +68,61 @@ fn cache_capacity_is_enforced_and_resize_trims() {
     );
     assert!(cache.is_empty());
 }
+
+#[test]
+fn cache_is_bounded_by_bytes_as_well_as_entries() {
+    let cache = Cache::new(1000, 0);
+    for i in 0..300 {
+        let name = must_name(&format!("big{i}.test"));
+        let rr = Rr {
+            name: name.clone(),
+            typ: TYPE_A,
+            class: 1,
+            ttl: 60,
+            data: vec![0; 60_000],
+            target: None,
+        };
+        let entry = Entry::new_positive(vec![rr], vec![], vec![]);
+        cache.put(name, TYPE_A, entry, 60);
+    }
+    assert!(!cache.is_empty());
+    assert!(
+        cache.len() * 60_000 <= 1000 * 1024,
+        "{} entries of 60 kB kept",
+        cache.len()
+    );
+}
+
+#[test]
+fn purge_drops_only_what_is_past_the_stale_window() {
+    for (stale_secs, left) in [(0, 1), (3600, 2)] {
+        let cache = Cache::new(16, stale_secs);
+        for (name, ttl) in [("old.test", 1), ("new.test", 60)] {
+            let entry = Entry::new_positive(vec![], vec![], vec![]);
+            cache.put(must_name(name), TYPE_A, entry, ttl);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(1100));
+        cache.purge();
+        assert_eq!(cache.len(), left);
+        assert!(cache.get(&must_name("new.test"), TYPE_A).is_some());
+    }
+}
+
+#[test]
+fn oversized_set_is_not_cached_and_replaces_the_old_one() {
+    let cache = Cache::new(1000, 0);
+    let name = must_name("big.test");
+    for (size, cached) in [(4, true), (300 << 10, false)] {
+        let rr = Rr {
+            name: name.clone(),
+            typ: TYPE_A,
+            class: 1,
+            ttl: 60,
+            data: vec![0; size],
+            target: None,
+        };
+        let entry = Entry::new_positive(vec![rr], vec![], vec![]);
+        cache.put(name.clone(), TYPE_A, entry, 60);
+        assert_eq!(cache.get(&name, TYPE_A).is_some(), cached);
+    }
+}
