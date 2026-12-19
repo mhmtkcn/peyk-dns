@@ -41,11 +41,19 @@ pub const MAX_TTL: u32 = 86400;
 pub const MAX_NEG_TTL: u32 = 3600;
 pub const MIN_INFRA_TTL: u32 = 10;
 pub const FAIL_TTL: u32 = 5;
+/// Longest life of data that failed validation (RFC 4035 4.7).
+pub const BAD_TTL: u32 = 60;
 pub const MAX_CNAME: usize = 12;
 pub const MAX_REFERRALS: usize = 30;
 pub const MAX_DEPTH: usize = 6;
 pub const MAX_TRIES: usize = 5;
 pub const MAX_NS_LOOKUPS: usize = 3;
+/// Name servers kept from one referral.
+pub const MAX_NS: usize = 20;
+/// Addresses used per name server and family.
+pub const MAX_NS_ADDRS: usize = 8;
+/// Addresses collected before choosing which servers to ask.
+pub const MAX_SERVER_ADDRS: usize = 64;
 pub const QUERY_BUDGET: i32 = 64;
 pub const CLIENT_TIMEOUT: Duration = Duration::from_secs(8);
 pub const UDP_TIMEOUT: Duration = Duration::from_millis(1500);

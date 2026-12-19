@@ -57,7 +57,7 @@ r = q('ent.test'); ok('empty non-terminal (NSEC): AD', r.rcode() == R.NOERROR an
 r = q('nope.nsec3'); ok('NXDOMAIN proven with NSEC3 (closest encloser): AD', r.rcode() == R.NXDOMAIN and AD(r) and has(r, T.NSEC3, 'authority'))
 r = q('www.nsec3', 'MX'); ok('NODATA proven with NSEC3: AD', r.rcode() == R.NOERROR and AD(r))
 r = q('ent.nsec3'); ok('empty non-terminal (NSEC3): AD', r.rcode() == R.NOERROR and not r.answer and AD(r))
-r = q('nope.optout'); ok('NXDOMAIN in an opt-out zone: AD', r.rcode() == R.NXDOMAIN and AD(r))
+r = q('nope.optout'); ok('NXDOMAIN in an opt-out zone: no AD (RFC 5155 9.2)', r.rcode() == R.NXDOMAIN and not AD(r))
 r = q('x.wild.test', 'MX'); ok('wildcard NODATA: AD', r.rcode() == R.NOERROR and not r.answer and AD(r))
 r = q('unsig.test', 'DS'); ok('no DS for an unsigned delegation, proven: AD', r.rcode() == R.NOERROR and AD(r) and has(r, T.SOA, 'authority'))
 

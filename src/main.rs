@@ -161,6 +161,15 @@ async fn main() -> ExitCode {
         }
     });
 
+    let r_purge = Arc::clone(&r);
+    tokio::spawn(async move {
+        let mut interval = tokio::time::interval(Duration::from_secs(300));
+        loop {
+            interval.tick().await;
+            r_purge.purge();
+        }
+    });
+
     let defaults = st.listen.is_empty();
     let listen_specs = if defaults {
         vec!["127.0.0.1:53".to_string(), "[::1]:53".to_string()]

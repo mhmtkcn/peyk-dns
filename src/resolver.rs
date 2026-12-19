@@ -1,14 +1,14 @@
-use crate::cache::{Cache, CacheKey, CachedEntry, Entry};
+use crate::cache::{Cache, CacheKey, CachedEntry, Entry, unix_now};
 use crate::config::{Acl, FwdZone, Settings, parse_forward, parse_settings};
 use crate::cookies::{CookieManager, same_client_cookie, split_cookie};
 use crate::dns::{
-    CLIENT_TIMEOUT, DnsName, FAIL_TTL, MAX_CNAME, MAX_DEPTH, MAX_INFLIGHT, MAX_NEG_TTL,
-    MAX_NS_LOOKUPS, MAX_REFERRALS, MAX_TCP_INFLIGHT, MAX_TRIES, MAX_TTL, MAX_UDP_PAYLOAD,
-    MIN_INFRA_TTL, OPT_COOKIE, OPT_EDE, Packer, QUERY_BUDGET, RC_BADCOOKIE, RC_BADVERS, RC_FORMERR,
-    RC_NOERROR, RC_NOTIMP, RC_NXDOMAIN, RC_REFUSED, RC_SERVFAIL, Rr, STALE_WAIT, TCP_TIMEOUT,
-    TYPE_A, TYPE_AAAA, TYPE_ANY, TYPE_CNAME, TYPE_DNAME, TYPE_DS, TYPE_HINFO, TYPE_NS, TYPE_OPT,
-    TYPE_RRSIG, TYPE_SOA, UDP_TIMEOUT, accept_reply, addr_of, build_query, err_reply,
-    minimised_name, must_name, parse_msg,
+    BAD_TTL, CLIENT_TIMEOUT, DnsName, FAIL_TTL, MAX_CNAME, MAX_DEPTH, MAX_INFLIGHT, MAX_NEG_TTL,
+    MAX_NS, MAX_NS_ADDRS, MAX_NS_LOOKUPS, MAX_REFERRALS, MAX_SERVER_ADDRS, MAX_TCP_INFLIGHT,
+    MAX_TRIES, MAX_TTL, MAX_UDP_PAYLOAD, MIN_INFRA_TTL, OPT_COOKIE, OPT_EDE, Packer, QUERY_BUDGET,
+    RC_BADCOOKIE, RC_BADVERS, RC_FORMERR, RC_NOERROR, RC_NOTIMP, RC_NXDOMAIN, RC_REFUSED,
+    RC_SERVFAIL, Rr, STALE_WAIT, TCP_TIMEOUT, TYPE_A, TYPE_AAAA, TYPE_ANY, TYPE_CNAME, TYPE_DNAME,
+    TYPE_DS, TYPE_HINFO, TYPE_NS, TYPE_OPT, TYPE_RRSIG, TYPE_SOA, UDP_TIMEOUT, accept_reply,
+    addr_of, build_query, err_reply, minimised_name, must_name, parse_msg,
 };
 use crate::dnssec::{SecState, VCtx, Validator, Verdict, covering};
 use crate::server::TlsState;
@@ -299,6 +299,12 @@ impl Resolver {
         true
     }
 
+    fn forget_cookie(&self, a: IpAddr) {
+        if let Some(s) = self.stat.lock().unwrap().get_mut(&a) {
+            s.cookie.clear();
+        }
+    }
+
     async fn exchange(
         &self,
         rc: &mut ReqCtx,
@@ -391,12 +397,15 @@ impl Resolver {
             }
         }
         let m = msg_opt.unwrap();
-        self.record(a, start.elapsed(), true);
-        if !m.is_truncated() {
+        // A server that gave us a cookie sends one back every time (RFC 7873
+        // 5.3), so a reply without one may be forged. Over TCP it cannot be.
+        let sent_server_cookie = opt.len() > 4 + cc.len();
+        let suspect = sent_server_cookie && !m.has_cookie;
+        self.record(a, start.elapsed(), !suspect);
+        if !suspect && !m.is_truncated() {
             return Ok(m);
         }
 
-        // Truncated: retry over TCP.
         let now = Instant::now();
         if rc.deadline <= now {
             return Err(ExchangeError::GiveUp);
@@ -427,13 +436,26 @@ impl Resolver {
         if m.is_truncated() || (edns && !self.check_cookie(&m, a, &cc)) {
             return Err(ExchangeError::Failed);
         }
+        if suspect {
+            self.record(a, start.elapsed(), true);
+            if !m.has_cookie {
+                self.forget_cookie(a);
+            }
+        }
         Ok(m)
     }
 
+    /// Deepest known delegation above `n` that outlasts the query. One learned
+    /// on the way down expires with it, so a cut about to expire is no use.
     pub fn closest_cut(&self, n: &DnsName) -> DnsName {
+        let until = unix_now() + (CLIENT_TIMEOUT.as_secs() as i64);
         let mut cur = n.clone();
         while !cur.is_root() {
-            if self.deleg.get(&cur, TYPE_NS).is_some() {
+            if self
+                .deleg
+                .peek(&cur, TYPE_NS)
+                .is_some_and(|e| e.exp > until)
+            {
                 return cur;
             }
             let Some(p) = cur.parent() else {
@@ -442,6 +464,11 @@ impl Resolver {
             cur = p;
         }
         DnsName::root()
+    }
+
+    fn add_addrs(&self, out: &mut Vec<IpAddr>, rrs: &[Rr]) {
+        let addrs = rrs.iter().filter_map(addr_of);
+        out.extend(addrs.filter(|&a| self.usable(a)).take(MAX_NS_ADDRS));
     }
 
     fn server_addrs<'a>(
@@ -459,7 +486,7 @@ impl Resolver {
                     return self.order(&f.addrs);
                 }
             }
-            let Some(e) = self.deleg.get(zone, TYPE_NS) else {
+            let Some(e) = self.deleg.peek(zone, TYPE_NS) else {
                 return Vec::new();
             };
             let mut types = vec![TYPE_A];
@@ -472,26 +499,17 @@ impl Resolver {
                 let Some(ref target) = ns.target else {
                     continue;
                 };
+                if out.len() >= MAX_SERVER_ADDRS {
+                    break;
+                }
                 let before = out.len();
                 for &t in &types {
-                    if let Some(g) = self.glue.get(target, t) {
-                        for x in &g.rrs {
-                            if let Some(a) = addr_of(x)
-                                && self.usable(a)
-                            {
-                                out.push(a);
-                            }
-                        }
-                    } else if let Some(g) = self.cache.get(target, t)
+                    if let Some(g) = self.glue.peek(target, t) {
+                        self.add_addrs(&mut out, &g.rrs);
+                    } else if let Some(g) = self.cache.peek(target, t)
                         && !g.neg
                     {
-                        for x in &g.rrs {
-                            if let Some(a) = addr_of(x)
-                                && self.usable(a)
-                            {
-                                out.push(a);
-                            }
-                        }
+                        self.add_addrs(&mut out, &g.rrs);
                     }
                 }
                 if out.len() == before {
@@ -507,13 +525,7 @@ impl Resolver {
                 }
                 for &t in &types {
                     let sub_res = self.resolve(rc, name, t, depth + 1).await;
-                    for x in &sub_res.rrs {
-                        if let Some(a) = addr_of(x)
-                            && self.usable(a)
-                        {
-                            out.push(a);
-                        }
-                    }
+                    self.add_addrs(&mut out, &sub_res.rrs);
                 }
             }
             self.order(&out)
@@ -570,7 +582,7 @@ impl Resolver {
                 };
                 let ttl = cap_ttl(&mut set, MAX_TTL);
                 let mut e = Entry::new_positive(set.clone(), sigs, proof);
-                e.exp = crate::cache::unix_now() + (ttl as i64);
+                e.exp = unix_now() + (ttl as i64);
                 e.ttl = ttl;
                 let cached = Arc::new(e).copy_out(ttl);
                 self.cache.put(
@@ -725,11 +737,15 @@ impl Resolver {
                     && (child.is_none() || child.as_ref() == Some(&x.name))
                 {
                     child = Some(x.name.clone());
-                    nsset.push(x.clone());
+                    if nsset.len() < MAX_NS && !nsset.iter().any(|ns| ns.target == x.target) {
+                        nsset.push(x.clone());
+                    }
                 }
             }
             if let Some(ch) = child {
-                let deleg_ttl = cap_ttl(&mut nsset, MAX_TTL).max(MIN_INFRA_TTL);
+                let deleg_ttl = cap_ttl(&mut nsset, MAX_TTL)
+                    .max(MIN_INFRA_TTL)
+                    .min(self.life_of_cut(zone));
                 self.deleg.put(
                     ch.clone(),
                     TYPE_NS,
@@ -742,12 +758,15 @@ impl Resolver {
                         continue;
                     }
                     if nsset.iter().any(|ns| ns.target.as_ref() == Some(&x.name)) {
-                        glue.entry(CacheKey {
-                            name: x.name.clone(),
-                            typ: x.typ,
-                        })
-                        .or_default()
-                        .push(x.clone());
+                        let set = glue
+                            .entry(CacheKey {
+                                name: x.name.clone(),
+                                typ: x.typ,
+                            })
+                            .or_default();
+                        if set.len() < MAX_NS_ADDRS {
+                            set.push(x.clone());
+                        }
                     }
                 }
                 for (k, mut set) in glue {
@@ -794,6 +813,19 @@ impl Resolver {
                 typ: qtype,
                 e: cached,
             }],
+        }
+    }
+
+    /// Seconds a delegation learned from the servers of `zone` may be kept.
+    /// It must not outlive the delegation of `zone`: a child could otherwise
+    /// stay reachable long after its parent was taken down.
+    fn life_of_cut(&self, zone: &DnsName) -> u32 {
+        if zone.is_root() || self.forward_for(zone).is_some() {
+            return MAX_TTL;
+        }
+        match self.deleg.peek(zone, TYPE_NS) {
+            Some(e) => (e.exp - unix_now()).clamp(1, MAX_TTL as i64) as u32,
+            None => MIN_INFRA_TTL,
         }
     }
 
@@ -1165,8 +1197,19 @@ impl Resolver {
         {
             let mut vctx = VCtx::new(self, v);
             res.sec = vctx.validate(&res).await;
+            if res.sec.st == SecState::Bogus {
+                self.distrust(&res.parts);
+            }
         }
         res
+    }
+
+    /// Keeps data that failed validation only briefly, whatever TTL it came
+    /// with, so that a forged reply does not block a name for long.
+    pub fn distrust(&self, parts: &[Part]) {
+        for p in parts {
+            self.cache.shorten(&p.owner, p.typ, &p.e.orig, BAD_TTL);
+        }
     }
 
     async fn refresh(&self, qname: &DnsName, qtype: u16) {
@@ -1462,6 +1505,12 @@ impl Resolver {
         st
     }
 
+    pub fn purge(&self) {
+        for c in [&self.cache, &self.deleg, &self.glue, &self.fail] {
+            c.purge();
+        }
+    }
+
     pub fn flush_all(&self) -> usize {
         let mut n = self.cache.flush() + self.deleg.flush() + self.glue.flush() + self.fail.flush();
         if let Some(ref v) = self.dnssec {
@@ -1607,5 +1656,307 @@ fn is_link_local(a: IpAddr) -> bool {
     match a {
         IpAddr::V4(v4) => v4.is_link_local(),
         IpAddr::V6(v6) => (v6.segments()[0] & 0xffc0) == 0xfe80,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::dns::{Message, TYPE_DNSKEY};
+    use crate::dnssec::{DsRec, ZoneKind, ZoneState, v_secure};
+    use tokio::net::TcpListener;
+
+    fn resolver(port: u16, dnssec: Option<Arc<Validator>>) -> Arc<Resolver> {
+        Resolver::new(
+            10_000,
+            0,
+            vec![IpAddr::V4(Ipv4Addr::LOCALHOST)],
+            port,
+            false,
+            true,
+            Vec::new(),
+            HashMap::new(),
+            Acl(Vec::new()),
+            Arc::new(CookieManager::new(None).unwrap()),
+            Arc::new(TlsState::new()),
+            dnssec,
+            false,
+            false,
+        )
+    }
+
+    fn rr(name: &str, typ: u16, ttl: u32, data: Vec<u8>) -> Rr {
+        Rr {
+            name: must_name(name),
+            typ,
+            class: 1,
+            ttl,
+            data,
+            target: None,
+        }
+    }
+
+    fn ns(owner: &str, target: &str, ttl: u32) -> Rr {
+        let t = must_name(target);
+        Rr {
+            target: Some(t.clone()),
+            ..rr(owner, TYPE_NS, ttl, t.as_bytes().to_vec())
+        }
+    }
+
+    fn message(ns: Vec<Rr>, ar: Vec<Rr>) -> Message {
+        Message {
+            id: 0,
+            flags: 0x8000,
+            qname: DnsName::root(),
+            qraw: Vec::new(),
+            qtype: TYPE_A,
+            qclass: 1,
+            an: Vec::new(),
+            ns,
+            ar,
+            edns: false,
+            edns_size: 0,
+            edns_ver: 0,
+            edns_ext: 0,
+            do_bit: false,
+            cookie: Vec::new(),
+            has_cookie: false,
+        }
+    }
+
+    fn life(e: &CachedEntry) -> i64 {
+        e.orig.exp - unix_now()
+    }
+
+    #[tokio::test]
+    async fn referral_keeps_a_bounded_set_of_servers() {
+        let r = resolver(53, None);
+        let child = must_name("big.test");
+        let mut nsset = Vec::new();
+        let mut glue = Vec::new();
+        for i in 0..200u8 {
+            // Every server is listed twice.
+            let host = format!("ns{i}.big.test");
+            nsset.push(ns("big.test", &host, 300));
+            nsset.push(ns("big.test", &host, 300));
+            for j in 0..50u8 {
+                glue.push(rr(&host, TYPE_A, 300, vec![192, 0, i, j]));
+            }
+        }
+        let c = r.classify(
+            &message(nsset, glue),
+            &must_name("test"),
+            &must_name("www.big.test"),
+            TYPE_A,
+        );
+        assert!(c.kind == ClassifyKind::Referral);
+
+        let kept = r.deleg.get(&child, TYPE_NS).unwrap().rrs;
+        assert!(kept.len() <= 20, "{} NS records kept", kept.len());
+        let targets: HashSet<_> = kept.iter().map(|x| x.target.clone()).collect();
+        assert_eq!(targets.len(), kept.len(), "duplicate NS records kept");
+        assert!(r.glue.len() <= 20, "{} glue sets kept", r.glue.len());
+        let set = r.glue.get(&must_name("ns0.big.test"), TYPE_A).unwrap().rrs;
+        assert!(set.len() <= 8, "{} glue addresses kept", set.len());
+    }
+
+    #[tokio::test]
+    async fn server_addresses_are_bounded_whatever_the_cache_holds() {
+        let r = resolver(53, None);
+        let zone = must_name("big.test");
+        let mut nsset = Vec::new();
+        for i in 0..20u8 {
+            let host = format!("ns{i}.other.test");
+            nsset.push(ns("big.test", &host, 300));
+            let set = (0..200u8)
+                .map(|j| rr(&host, TYPE_A, 300, vec![192, 0, i, j]))
+                .collect();
+            let e = Entry::new_positive(set, Vec::new(), Vec::new());
+            r.cache.put(must_name(&host), TYPE_A, e, 300);
+        }
+        let e = Entry::new_positive(nsset, Vec::new(), Vec::new());
+        r.deleg.put(zone.clone(), TYPE_NS, e, 300);
+        let mut rc = ReqCtx::new(CLIENT_TIMEOUT, QUERY_BUDGET);
+        let n = r.server_addrs(&mut rc, &zone, 0).await.len();
+        assert!((1..=64).contains(&n), "{n} addresses collected");
+    }
+
+    #[tokio::test]
+    async fn delegation_does_not_outlive_the_one_it_came_through() {
+        let r = resolver(53, None);
+        let parent = must_name("ghost.test");
+        let e = Entry::new_positive(
+            vec![ns("ghost.test", "ns.ghost.test", 100)],
+            Vec::new(),
+            Vec::new(),
+        );
+        r.deleg.put(parent.clone(), TYPE_NS, e, 100);
+        let m = message(
+            vec![ns("sub.ghost.test", "ns.sub.ghost.test", 86400)],
+            vec![rr("ns.sub.ghost.test", TYPE_A, 86400, vec![192, 0, 2, 1])],
+        );
+        r.classify(&m, &parent, &must_name("www.sub.ghost.test"), TYPE_A);
+        let sub = r.deleg.get(&must_name("sub.ghost.test"), TYPE_NS).unwrap();
+        assert!(life(&sub) <= 100, "kept for {} s", life(&sub));
+    }
+
+    #[tokio::test]
+    async fn closest_cut_skips_a_delegation_about_to_expire() {
+        let r = resolver(53, None);
+        let put = |zone: &str, ttl| {
+            let e = Entry::new_positive(vec![ns(zone, "ns.test", ttl)], Vec::new(), Vec::new());
+            r.deleg.put(must_name(zone), TYPE_NS, e, ttl);
+        };
+        put("test", 300);
+        put("old.test", 2);
+        let cut = r.closest_cut(&must_name("www.old.test"));
+        assert_eq!(cut, must_name("test"));
+    }
+
+    /// Answers `req` with the A record `addr`, with a cookie option if asked.
+    fn reply(req: &[u8], addr: [u8; 4], cookie: bool) -> Vec<u8> {
+        let m = parse_msg(req).unwrap();
+        let mut b = req[..12 + m.qraw.len() + 4].to_vec();
+        b[2] = 0x84;
+        b[3] = 0;
+        b[7] = 1;
+        b[11] = 1;
+        b.extend_from_slice(&[0xC0, 12, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4]);
+        b.extend_from_slice(&addr);
+        b.extend_from_slice(&[0, 0, 41, 4, 208, 0, 0, 0, 0, 0]);
+        if cookie {
+            b.extend_from_slice(&[20, 0, 10, 0, 16]);
+            b.extend_from_slice(&m.cookie[..8]);
+            b.extend_from_slice(b"srvcooky");
+        } else {
+            b.push(0);
+        }
+        b
+    }
+
+    /// A server whose first UDP reply has a cookie and whose later ones do not.
+    /// Over TCP it answers truthfully, with a cookie only if `tcp_cookie`.
+    async fn cookie_server(tcp_cookie: bool) -> u16 {
+        let (tcp, udp) = loop {
+            let tcp = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            if let Ok(udp) = UdpSocket::bind(tcp.local_addr().unwrap()).await {
+                break (tcp, udp);
+            }
+        };
+        let port = udp.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let mut buf = [0u8; 2048];
+            let mut first = true;
+            while let Ok((n, from)) = udp.recv_from(&mut buf).await {
+                let addr = if first {
+                    [192, 0, 2, 1]
+                } else {
+                    [203, 0, 113, 66]
+                };
+                let out = reply(&buf[..n], addr, first);
+                first = false;
+                let _ = udp.send_to(&out, from).await;
+            }
+        });
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = tcp.accept().await {
+                let n = s.read_u16().await.unwrap() as usize;
+                let mut req = vec![0u8; n];
+                s.read_exact(&mut req).await.unwrap();
+                let out = reply(&req, [192, 0, 2, 1], tcp_cookie);
+                s.write_u16(out.len() as u16).await.unwrap();
+                s.write_all(&out).await.unwrap();
+            }
+        });
+        port
+    }
+
+    async fn ask(r: &Resolver) -> Vec<u8> {
+        let mut rc = ReqCtx::new(CLIENT_TIMEOUT, QUERY_BUDGET);
+        let a = IpAddr::V4(Ipv4Addr::LOCALHOST);
+        let m = r
+            .exchange(&mut rc, a, &must_name("www.test"), TYPE_A)
+            .await
+            .unwrap();
+        m.an[0].data.clone()
+    }
+
+    fn has_server_cookie(r: &Resolver) -> bool {
+        let guard = r.stat.lock().unwrap();
+        !guard[&IpAddr::V4(Ipv4Addr::LOCALHOST)].cookie.is_empty()
+    }
+
+    #[tokio::test]
+    async fn udp_reply_without_the_expected_cookie_is_checked_over_tcp() {
+        let r = resolver(cookie_server(true).await, None);
+        assert_eq!(ask(&r).await, [192, 0, 2, 1]);
+        assert!(has_server_cookie(&r));
+        assert_eq!(ask(&r).await, [192, 0, 2, 1]);
+        assert!(has_server_cookie(&r));
+    }
+
+    #[tokio::test]
+    async fn cookie_support_is_forgotten_only_after_a_tcp_reply() {
+        let r = resolver(cookie_server(false).await, None);
+        ask(&r).await;
+        assert!(has_server_cookie(&r));
+        assert_eq!(ask(&r).await, [192, 0, 2, 1]);
+        assert!(!has_server_cookie(&r));
+    }
+
+    fn validator() -> Arc<Validator> {
+        let ds = DsRec {
+            tag: 1,
+            alg: 13,
+            dt: 2,
+            digest: vec![0; 32],
+        };
+        let anchors = HashMap::from([(must_name("example"), vec![ds])]);
+        Arc::new(Validator::new(anchors, Vec::new()))
+    }
+
+    async fn check_unsigned_a(r: &Resolver) {
+        let n = must_name("example");
+        let set = vec![rr("example", TYPE_A, 86400, vec![192, 0, 2, 1])];
+        let e = Entry::new_positive(set, Vec::new(), Vec::new());
+        r.cache.put(n.clone(), TYPE_A, e, 86400);
+        let res = ResolveResult {
+            parts: vec![Part {
+                e: r.cache.get(&n, TYPE_A).unwrap(),
+                owner: n,
+                typ: TYPE_A,
+            }],
+            ..Default::default()
+        };
+        assert_eq!(r.checked(res).await.sec.st, SecState::Bogus);
+    }
+
+    #[tokio::test]
+    async fn bogus_answer_is_cached_for_a_minute_at_most() {
+        let v = validator();
+        let zone = ZoneState {
+            kind: ZoneKind::Secure,
+            keys: Vec::new(),
+            v: v_secure(),
+            exp: 0,
+        };
+        v.remember(must_name("example"), zone, 3600);
+        let r = resolver(53, Some(v));
+        check_unsigned_a(&r).await;
+        let e = r.cache.get(&must_name("example"), TYPE_A).unwrap();
+        assert!(life(&e) <= 60, "kept for {} s", life(&e));
+    }
+
+    #[tokio::test]
+    async fn bogus_dnskey_set_is_cached_for_a_minute_at_most() {
+        let r = resolver(53, Some(validator()));
+        let n = must_name("example");
+        let junk = vec![rr("example", TYPE_DNSKEY, 86400, vec![1, 1, 3, 13, 9, 9])];
+        let e = Entry::new_positive(junk, Vec::new(), Vec::new());
+        r.cache.put(n.clone(), TYPE_DNSKEY, e, 86400);
+        check_unsigned_a(&r).await;
+        let e = r.cache.get(&n, TYPE_DNSKEY).unwrap();
+        assert!(life(&e) <= 60, "kept for {} s", life(&e));
     }
 }

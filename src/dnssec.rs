@@ -437,6 +437,20 @@ impl Nsec3Rec {
             after || before
         }
     }
+
+    pub fn opt_out(&self) -> bool {
+        self.flags & 1 != 0
+    }
+
+    /// What a proof resting on this record covering a name is worth: an
+    /// opt-out span may hide unsigned delegations (RFC 5155 9.2).
+    fn covered_verdict(&self) -> Verdict {
+        if self.opt_out() {
+            v_insecure("opt-out")
+        } else {
+            v_secure()
+        }
+    }
 }
 
 /// RFC 5155 Section 5: iterated SHA-1 over the name and salt.
@@ -549,24 +563,26 @@ pub fn time_valid(s: &SigRec, now_unix: i64) -> u16 {
     0
 }
 
-pub fn verify_set(
+/// Returns the signature that proves `set`. Only its fields can be trusted: the
+/// others in `sigs` may be anything.
+pub fn verify_sig(
     set: &[Rr],
     sigs: &[Rr],
     signer: &DnsName,
     keys: &[DnsKey],
     now_unix: i64,
     b: &mut Budget,
-) -> Verdict {
+) -> Result<SigRec, Verdict> {
     if set.is_empty() {
-        return v_bogus(EDE_BOGUS, "empty record set");
+        return Err(v_bogus(EDE_BOGUS, "empty record set"));
     }
     let owner = &set[0].name;
     let typ = set[0].typ;
     if sigs.is_empty() {
-        return v_bogus(
+        return Err(v_bogus(
             EDE_RRSIGS_MISSING,
             format!("no signature for {} {}", owner, type_name(typ)),
-        );
+        ));
     }
     let mut why = v_bogus(
         EDE_DNSKEY_MISSING,
@@ -615,10 +631,10 @@ pub fn verify_set(
             }
             b.sigs -= 1;
             if b.sigs < 0 {
-                return v_bogus(EDE_BOGUS, "too many signatures to check");
+                return Err(v_bogus(EDE_BOGUS, "too many signatures to check"));
             }
             if verify_algorithm(s.alg, &k.pub_key, &data, &s.sig) {
-                return v_secure();
+                return Ok(s);
             }
             why = v_bogus(
                 EDE_BOGUS,
@@ -631,7 +647,21 @@ pub fn verify_set(
             );
         }
     }
-    why
+    Err(why)
+}
+
+pub fn verify_set(
+    set: &[Rr],
+    sigs: &[Rr],
+    signer: &DnsName,
+    keys: &[DnsKey],
+    now_unix: i64,
+    b: &mut Budget,
+) -> Verdict {
+    match verify_sig(set, sigs, signer, keys, now_unix, b) {
+        Ok(_) => v_secure(),
+        Err(vd) => vd,
+    }
 }
 
 pub fn signer_of(sigs: &[Rr], typ: u16) -> Option<DnsName> {
@@ -640,17 +670,6 @@ pub fn signer_of(sigs: &[Rr], typ: u16) -> Option<DnsName> {
             && s.covered == typ
         {
             return Some(s.signer);
-        }
-    }
-    None
-}
-
-pub fn sig_labels(sigs: &[Rr], typ: u16) -> Option<usize> {
-    for x in sigs {
-        if let Some(s) = parse_sig(x)
-            && s.covered == typ
-        {
-            return Some(s.labels as usize);
         }
     }
     None
@@ -963,7 +982,15 @@ impl<'a> VCtx<'a> {
             usable.retain(|d| d.dt != 1);
         }
         let res = self.r.resolve(&mut self.rc, zone, TYPE_DNSKEY, 1).await;
-        let Some(e) = first_positive(&res, zone, TYPE_DNSKEY) else {
+        let z = self.check_keys(zone, &usable, &res);
+        if z.kind == ZoneKind::Bogus {
+            self.r.distrust(&res.parts);
+        }
+        z
+    }
+
+    fn check_keys(&mut self, zone: &DnsName, usable: &[DsRec], res: &ResolveResult) -> ZoneState {
+        let Some(e) = first_positive(res, zone, TYPE_DNSKEY) else {
             if res.rcode == RC_SERVFAIL {
                 return ZoneState {
                     kind: ZoneKind::Bogus,
@@ -1118,6 +1145,20 @@ impl<'a> VCtx<'a> {
 
     async fn step(&mut self, n: &DnsName, parent: &DnsName, keys: &[DnsKey]) -> (ZoneState, i64) {
         let res = self.r.resolve(&mut self.rc, n, TYPE_DS, 1).await;
+        let (z, ttl) = self.check_ds(n, parent, keys, &res).await;
+        if z.kind == ZoneKind::Bogus {
+            self.r.distrust(&res.parts);
+        }
+        (z, ttl)
+    }
+
+    async fn check_ds(
+        &mut self,
+        n: &DnsName,
+        parent: &DnsName,
+        keys: &[DnsKey],
+        res: &ResolveResult,
+    ) -> (ZoneState, i64) {
         if res.rcode == RC_SERVFAIL {
             return (
                 ZoneState {
@@ -1132,7 +1173,7 @@ impl<'a> VCtx<'a> {
                 5,
             );
         }
-        if let Some(e) = first_positive(&res, n, TYPE_DS) {
+        if let Some(e) = first_positive(res, n, TYPE_DS) {
             let vd = self.check_set(e, parent, keys);
             if vd.st != SecState::Secure {
                 return (
@@ -1261,16 +1302,21 @@ impl<'a> VCtx<'a> {
             if !set[0].name.is_sub(zone) {
                 continue;
             }
-            let vd = verify_set(
+            let sig = verify_sig(
                 &set,
                 &covering(proof, &set[0].name, t),
                 zone,
                 keys,
                 self.now_unix,
                 &mut self.b,
-            );
-            if vd.st != SecState::Secure {
-                return Err(vd);
+            )?;
+            // A wildcard's own record, expanded to another name, says nothing
+            // about that name (RFC 4035 5.4).
+            if (sig.labels as usize) != set[0].name.owner_labels() {
+                return Err(v_bogus(
+                    EDE_BOGUS,
+                    format!("{} at {} comes from a wildcard", type_name(t), set[0].name),
+                ));
             }
             for x in &set {
                 if t == TYPE_NSEC {
@@ -1485,7 +1531,7 @@ impl<'a> VCtx<'a> {
                 ),
             );
         };
-        if cover.flags & 1 != 0 {
+        if cover.opt_out() {
             return (ZoneKind::Insecure, v_secure());
         }
         (ZoneKind::Inside, v_secure())
@@ -1594,14 +1640,13 @@ impl<'a> VCtx<'a> {
             );
         }
         let zone = zone_opt.unwrap();
-        let vd = verify_set(set, &e.sigs, &zone, &z.keys, self.now_unix, &mut self.b);
-        if vd.st != SecState::Secure {
-            return (vd, exp);
-        }
+        let sig = match verify_sig(set, &e.sigs, &zone, &z.keys, self.now_unix, &mut self.b) {
+            Ok(sig) => sig,
+            Err(vd) => return (vd, exp),
+        };
         exp = exp.min(self.sig_expiry(&e.sigs));
-        if let Some(l) = sig_labels(&e.sigs, typ)
-            && l < owner.owner_labels()
-        {
+        let l = sig.labels as usize;
+        if l < owner.owner_labels() {
             let vd = self.wildcard_proof(owner, l, &zone, &z.keys, &e.proof);
             if vd.st != SecState::Secure {
                 return (vd, exp);
@@ -1674,8 +1719,8 @@ impl<'a> VCtx<'a> {
                 return vd;
             }
             let nc = owner.ancestor(ce.label_count() + 1);
-            if let Ok(Some(_)) = self.n3_cover(&nc, &n3s) {
-                return v_secure();
+            if let Ok(Some(cover)) = self.n3_cover(&nc, &n3s) {
+                return cover.covered_verdict();
             }
         }
         v_bogus(
@@ -1845,7 +1890,7 @@ impl<'a> VCtx<'a> {
             return vd;
         }
         if rcode == RC_NXDOMAIN {
-            let Some((ce, _, _)) = self.closest_encloser(n, zone, n3s) else {
+            let Some((ce, _, cover)) = self.closest_encloser(n, zone, n3s) else {
                 return v_bogus(
                     EDE_NSEC_MISSING,
                     format!("no NSEC3 closest encloser proof for {n}"),
@@ -1858,7 +1903,7 @@ impl<'a> VCtx<'a> {
                     format!("no NSEC3 proves there is no wildcard at {ce}"),
                 );
             }
-            return v_secure();
+            return cover.covered_verdict();
         }
         let Ok(m) = self.n3_match(n, n3s) else {
             return v_bogus(EDE_BOGUS, "too many NSEC3 hashes");
@@ -1878,15 +1923,14 @@ impl<'a> VCtx<'a> {
                 format!("no NSEC3 proves {n} has no {} data", type_name(qtype)),
             );
         };
-        let cover_flags = cover.flags;
-        if qtype == TYPE_DS && (cover_flags & 1) != 0 {
-            return v_insecure("opt-out");
+        if qtype == TYPE_DS && cover.opt_out() {
+            return cover.covered_verdict();
         }
         let wc = ce.wildcard_of();
         if let Ok(Some(w)) = self.n3_match(&wc, n3s)
             && no_type(&w.types, &wc, zone, qtype)
         {
-            return v_secure();
+            return cover.covered_verdict();
         }
         v_bogus(
             EDE_NSEC_MISSING,
@@ -2488,6 +2532,173 @@ mod tests {
             for alg in [8u8, 10, 13, 14, 15] {
                 assert!(!verify_algorithm(alg, &d, &d, &d));
             }
+        }
+    }
+
+    /// The zone "example." with an Ed25519 key made for the test.
+    struct Signer {
+        pair: signature::Ed25519KeyPair,
+        key: DnsKey,
+    }
+
+    impl Signer {
+        fn new() -> Self {
+            use aws_lc_rs::signature::KeyPair;
+            let pair = signature::Ed25519KeyPair::generate().unwrap();
+            let pub_key = STANDARD.encode(pair.public_key());
+            let key = parse_key(&key_rr("example", 257, 15, &pub_key)).unwrap();
+            Self { pair, key }
+        }
+
+        fn sign(&self, set: &[Rr], labels: u8) -> Rr {
+            let now = unix_now() as u32;
+            let mut d = set[0].typ.to_be_bytes().to_vec();
+            d.extend_from_slice(&[15, labels]);
+            d.extend_from_slice(&3600u32.to_be_bytes());
+            d.extend_from_slice(&(now + 3600).to_be_bytes());
+            d.extend_from_slice(&(now - 3600).to_be_bytes());
+            d.extend_from_slice(&self.key.tag.to_be_bytes());
+            d.extend_from_slice(must_name("example").as_bytes());
+            let mut sig = Rr {
+                typ: TYPE_RRSIG,
+                data: d,
+                ..set[0].clone()
+            };
+            let end = sig.data.len();
+            sig.data.push(0); // parse_sig wants a signature, even a wrong one
+            let data = signed_data(&parse_sig(&sig).unwrap(), set);
+            sig.data.truncate(end);
+            sig.data.extend_from_slice(self.pair.sign(&data).as_ref());
+            sig
+        }
+
+        async fn verdict(&self, owner: &str, typ: u16, e: crate::cache::Entry) -> SecState {
+            let anchors = HashMap::from([(must_name("example"), Vec::new())]);
+            let v = std::sync::Arc::new(Validator::new(anchors, Vec::new()));
+            let zone = ZoneState {
+                kind: ZoneKind::Secure,
+                keys: vec![self.key.clone()],
+                v: v_secure(),
+                exp: 0,
+            };
+            v.remember(must_name("example"), zone, 3600);
+            let r = Resolver::new(
+                100,
+                0,
+                Vec::new(),
+                53,
+                false,
+                true,
+                Vec::new(),
+                HashMap::new(),
+                crate::config::Acl(Vec::new()),
+                std::sync::Arc::new(crate::cookies::CookieManager::new(None).unwrap()),
+                std::sync::Arc::new(crate::server::TlsState::new()),
+                Some(std::sync::Arc::clone(&v)),
+                false,
+                false,
+            );
+            let res = ResolveResult {
+                parts: vec![Part {
+                    owner: must_name(owner),
+                    typ,
+                    e: std::sync::Arc::new(e).copy_out(3600),
+                }],
+                ..Default::default()
+            };
+            VCtx::new(&r, &v).validate(&res).await.st
+        }
+    }
+
+    fn plain_rr(owner: &str, typ: u16, data: Vec<u8>) -> Rr {
+        Rr {
+            name: must_name(owner),
+            typ,
+            class: 1,
+            ttl: 3600,
+            data,
+            target: None,
+        }
+    }
+
+    fn nsec_rr(owner: &str, next: &str, bitmap: &[u8]) -> Rr {
+        let mut d = must_name(next).as_bytes().to_vec();
+        d.extend_from_slice(bitmap);
+        plain_rr(owner, TYPE_NSEC, d)
+    }
+
+    fn nsec3_rr(owner: &str, next: &str, flags: u8, bitmap: &[u8]) -> Rr {
+        let h = nsec3_hash(&must_name(owner), &[], 0);
+        let next = nsec3_hash(&must_name(next), &[], 0);
+        let mut d = vec![1, flags, 0, 0, 0, next.len() as u8];
+        d.extend_from_slice(&next);
+        d.extend_from_slice(bitmap);
+        let label = BASE32HEX_NOPAD.encode(&h).to_ascii_lowercase();
+        plain_rr(&format!("{label}.example"), TYPE_NSEC3, d)
+    }
+
+    const MX_ONLY: &[u8] = &[0, 2, 0, 1];
+
+    #[tokio::test]
+    async fn nsec_expanded_from_a_wildcard_proves_nothing() {
+        let z = Signer::new();
+        let neg = |proof| crate::cache::Entry::new_negative(Vec::new(), 0, proof);
+
+        let own = nsec_rr("www.example", "example", MX_ONLY);
+        let sig = z.sign(std::slice::from_ref(&own), 2);
+        let st = z.verdict("www.example", TYPE_A, neg(vec![own, sig])).await;
+        assert_eq!(st, SecState::Secure);
+
+        // The NSEC of *.example, presented as if it were the one of www.example.
+        let moved = nsec_rr("www.example", "example", MX_ONLY);
+        let sig = z.sign(std::slice::from_ref(&moved), 1);
+        let st = z
+            .verdict("www.example", TYPE_A, neg(vec![moved, sig]))
+            .await;
+        assert_eq!(st, SecState::Bogus);
+    }
+
+    #[tokio::test]
+    async fn decoy_signature_does_not_hide_a_wildcard_answer() {
+        let z = Signer::new();
+        let set = vec![plain_rr("www.example", TYPE_A, vec![192, 0, 2, 1])];
+        let real = z.sign(&set, 1);
+        let mut decoy = z.sign(&set, 2);
+        *decoy.data.last_mut().unwrap() ^= 1;
+        let sigs = vec![decoy, real];
+        let e = crate::cache::Entry::new_positive(set.clone(), sigs.clone(), Vec::new());
+        assert_eq!(z.verdict("www.example", TYPE_A, e).await, SecState::Bogus);
+
+        let gap = nsec_rr("*.example", "example", MX_ONLY);
+        let proof = vec![gap.clone(), z.sign(std::slice::from_ref(&gap), 1)];
+        let e = crate::cache::Entry::new_positive(set, sigs, proof);
+        assert_eq!(z.verdict("www.example", TYPE_A, e).await, SecState::Secure);
+    }
+
+    #[tokio::test]
+    async fn denial_from_an_opt_out_span_is_insecure() {
+        let z = Signer::new();
+        for (flags, want) in [(0, SecState::Secure), (1, SecState::Insecure)] {
+            // The one record of a zone with nothing below its apex: it matches
+            // the apex and covers every other name.
+            let n3 = nsec3_rr("example", "example", flags, &[0, 1, 0x22]); // NS SOA
+            let proof = vec![n3.clone(), z.sign(std::slice::from_ref(&n3), 2)];
+
+            let e = crate::cache::Entry::new_negative(Vec::new(), RC_NXDOMAIN, proof.clone());
+            assert_eq!(z.verdict("www.example", 0, e).await, want, "NXDOMAIN");
+
+            let set = vec![plain_rr("www.example", TYPE_A, vec![192, 0, 2, 1])];
+            let sigs = vec![z.sign(&set, 1)];
+            let e = crate::cache::Entry::new_positive(set, sigs, proof);
+            assert_eq!(z.verdict("www.example", TYPE_A, e).await, want, "wildcard");
+
+            let apex = nsec3_rr("example", "*.example", flags, &[0, 1, 0x22]);
+            let wild = nsec3_rr("*.example", "example", flags, MX_ONLY);
+            let sigs = [&apex, &wild].map(|x| z.sign(std::slice::from_ref(x), 2));
+            let proof = [vec![apex, wild], sigs.to_vec()].concat();
+            let e = crate::cache::Entry::new_negative(Vec::new(), 0, proof);
+            let got = z.verdict("www.example", TYPE_A, e).await;
+            assert_eq!(got, want, "wildcard NODATA");
         }
     }
 }

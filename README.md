@@ -69,7 +69,8 @@ Not post-quantum yet: Plain DNS on port 53, and Peyk's own queries to authoritat
 - **Hard to forge answers to.** Every upstream query uses a random source
   port, a random ID and random letter case in the name (0x20), and the reply
   must match all three and come from the address that was asked. Servers
-  that support DNS cookies must also echo Peyk's client cookie.
+  that support DNS cookies must also echo Peyk's client cookie; if one stops
+  doing so over UDP, the question is asked again over TCP.
 - **Discreet.** QNAME minimisation keeps the full name you looked up away
   from the root and top-level-domain servers.
 - **Strict about what it believes.** A server is trusted only for names
@@ -78,7 +79,8 @@ Not post-quantum yet: Plain DNS on port 53, and Peyk's own queries to authoritat
   handed to clients.
 - **Bounded work.** Each client query has a time limit and a cap on upstream
   queries, CNAME hops, referrals and name-server lookups, so a hostile zone
-  cannot turn one question into a flood.
+  cannot turn one question into a flood. The caches are limited in bytes as
+  well as in entries.
 - **No reach into your own network.** Name servers that claim loopback or
   link-local addresses are ignored.
 - **Cryptographic proof, when asked for.** With `-dnssec validate` a forged
@@ -271,7 +273,8 @@ GitHub Actions run that built it:
     -listen ADDR   address to listen on, repeatable (default 127.0.0.1:53 and [::1]:53)
     -allow CIDR    client network allowed to query, repeatable
                    (default: loopback and private ranges)
-    -cache N       maximum cached record sets (default 200000)
+    -cache N       maximum cached record sets (default 200000), at 1 KiB each
+                   on average
     -4             query upstream servers over IPv4 only
     -root ADDR     use these root servers instead of the built-in list (labs)
     -port N        upstream port (labs)
