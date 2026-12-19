@@ -326,3 +326,7 @@ serve-stale, bailiwick protection, and DNSSEC record parser robustness.
 ## License
 
 BSD 3-Clause. See LICENSE.
+
+## Project information
+
+Project overview: [Peyk DNS](https://mehmet.akcin.net/tools/peyk/), an open-source project by [Mehmet Akcin](https://mehmet.akcin.net/).
