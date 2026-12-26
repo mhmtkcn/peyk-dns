@@ -210,7 +210,7 @@ applies to encrypted clients too.
 
     dnssec validate
 
-Off by default; turn it on in `peyk.conf`. Peyk then asks for signatures
+The shipped `peyk.conf` enables validation for new service installations. Existing configurations and bare CLI invocation retain their prior behavior; use `dnssec off` explicitly only if needed. Peyk then asks for signatures
 with every upstream query and follows the chain of trust from the root
 key-signing keys (KSK-2017 and KSK-2024, built in) down to the answer:
 
