@@ -1996,7 +1996,13 @@ mod tests {
         let mut rc = ReqCtx::new(CLIENT_TIMEOUT, QUERY_BUDGET);
         let a = IpAddr::V4(Ipv4Addr::LOCALHOST);
         let m = r
-            .exchange(&mut rc, a, &must_name("www.test"), TYPE_A, &must_name("test"))
+            .exchange(
+                &mut rc,
+                a,
+                &must_name("www.test"),
+                TYPE_A,
+                &must_name("test"),
+            )
             .await
             .unwrap();
         m.an[0].data.clone()
