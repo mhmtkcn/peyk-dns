@@ -259,10 +259,25 @@ impl Resolver {
         if a.is_ipv6() && !self.use6 {
             return false;
         }
-        if self.fwd_to.contains_key(&a) {
-            return true;
+        self.lab || public_nameserver(a)
+    }
+
+    // An explicitly configured forwarder is trusted only for its own zone.
+    // An Internet delegation with the same IP must not inherit its permission,
+    // its custom port, or the recursion-desired bit.
+    fn upstream_route(&self, zone: &DnsName, a: IpAddr) -> Option<(u16, bool)> {
+        let a = unmap_ip(a);
+        if a.is_unspecified() || a.is_multicast() {
+            return None;
         }
-        self.lab || (!a.is_loopback() && !is_link_local(a))
+        if self
+            .fwd
+            .iter()
+            .any(|f| &f.zone == zone && f.addrs.contains(&a))
+        {
+            return self.fwd_to.get(&a).map(|&port| (port, true));
+        }
+        self.usable(a).then_some((self.port, false))
     }
 
     fn cookie_opt(&self, a: IpAddr) -> (Vec<u8>, [u8; 8]) {
@@ -311,18 +326,28 @@ impl Resolver {
         a: IpAddr,
         qname: &DnsName,
         qtype: u16,
+        zone: &DnsName,
     ) -> Result<crate::dns::Message, ExchangeError> {
-        let mut m = self.exchange_once(rc, a, qname, qtype, true).await?;
+        let a = unmap_ip(a);
+        let (port, forward) = self.upstream_route(zone, a).ok_or(ExchangeError::Failed)?;
+        let mut m = self
+            .exchange_once(rc, a, qname, qtype, true, port, forward)
+            .await?;
         if m.full_rcode() == RC_BADCOOKIE {
             self.n_bad_cookie.fetch_add(1, Ordering::Relaxed);
-            m = self.exchange_once(rc, a, qname, qtype, true).await?;
+            m = self
+                .exchange_once(rc, a, qname, qtype, true, port, forward)
+                .await?;
         }
         if m.rcode() == RC_FORMERR {
-            m = self.exchange_once(rc, a, qname, qtype, false).await?;
+            m = self
+                .exchange_once(rc, a, qname, qtype, false, port, forward)
+                .await?;
         }
         Ok(m)
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn exchange_once(
         &self,
         rc: &mut ReqCtx,
@@ -330,6 +355,8 @@ impl Resolver {
         qname: &DnsName,
         qtype: u16,
         edns: bool,
+        port: u16,
+        forward: bool,
     ) -> Result<crate::dns::Message, ExchangeError> {
         let now = Instant::now();
         if rc.budget <= 0 || rc.deadline <= now {
@@ -339,14 +366,13 @@ impl Resolver {
         rc.budget -= 1;
         self.n_upstream.fetch_add(1, Ordering::Relaxed);
 
-        let port = self.fwd_to.get(&a).copied().unwrap_or(self.port);
         let (opt, cc) = if edns {
             self.cookie_opt(a)
         } else {
             (Vec::new(), [0u8; 8])
         };
         let (mut q, id, qraw) = build_query(qname, qtype, edns, &opt, self.dnssec.is_some());
-        if self.fwd_to.contains_key(&a) {
+        if forward {
             q[2] |= 0x01; // RD bit for forward targets
         }
 
@@ -467,7 +493,7 @@ impl Resolver {
     }
 
     fn add_addrs(&self, out: &mut Vec<IpAddr>, rrs: &[Rr]) {
-        let addrs = rrs.iter().filter_map(addr_of);
+        let addrs = rrs.iter().filter_map(addr_of).map(unmap_ip);
         out.extend(addrs.filter(|&a| self.usable(a)).take(MAX_NS_ADDRS));
     }
 
@@ -895,7 +921,7 @@ impl Resolver {
 
             let addrs = self.server_addrs(rc, &zone, depth).await;
             for a in addrs.into_iter().take(MAX_TRIES) {
-                let m = match self.exchange(rc, a, &ask, atype).await {
+                let m = match self.exchange(rc, a, &ask, atype, &zone).await {
                     Ok(m) => m,
                     Err(ExchangeError::GiveUp) => return None,
                     Err(ExchangeError::Failed) => continue,
@@ -1652,10 +1678,35 @@ fn dnssec_sections(res: &ResolveResult) -> (Vec<Rr>, Vec<Rr>) {
     (an, ns)
 }
 
-fn is_link_local(a: IpAddr) -> bool {
-    match a {
-        IpAddr::V4(v4) => v4.is_link_local(),
-        IpAddr::V6(v6) => (v6.segments()[0] & 0xffc0) == 0xfe80,
+// Only Internet-routable addresses may be learned from DNS. Use stable Rust
+// address helpers plus special-use ranges; the explicit lab mode is the
+// escape hatch for a private iterative hierarchy.
+fn public_nameserver(a: IpAddr) -> bool {
+    match unmap_ip(a) {
+        IpAddr::V4(v4) => {
+            let [a, b, c, _] = v4.octets();
+            !(v4.is_private()
+                || v4.is_loopback()
+                || v4.is_link_local()
+                || a == 0
+                || a >= 224
+                || (a == 100 && (64..=127).contains(&b))
+                || (a == 192 && b == 0 && (c == 0 || c == 2))
+                || (a == 192 && b == 88 && c == 99)
+                || (a == 198 && (b == 18 || b == 19))
+                || (a == 198 && b == 51 && c == 100)
+                || (a == 203 && b == 0 && c == 113))
+        }
+        IpAddr::V6(v6) => {
+            let [a, b, ..] = v6.segments();
+            // Global unicast only; exclude protocol assignments, documentation
+            // and 6to4 (which can encode a non-public IPv4 destination).
+            (a & 0xe000) == 0x2000
+                && !(a == 0x2001 && b < 0x0200)
+                && !(a == 0x2001 && b == 0x0db8)
+                && a != 0x2002
+                && !(a == 0x3fff && b < 0x1000)
+        }
     }
 }
 
@@ -1727,6 +1778,75 @@ mod tests {
 
     fn life(e: &CachedEntry) -> i64 {
         e.orig.exp - unix_now()
+    }
+
+    #[tokio::test]
+    async fn learned_nameservers_cannot_reach_private_forwarders() {
+        let mut r = resolver(53, None);
+        let (fwd, ports) = build_forward_table(&["corp.internal=10.0.0.53:5301".into()]).unwrap();
+        let inner = Arc::get_mut(&mut r).unwrap();
+        inner.lab = false;
+        inner.use6 = true;
+        inner.fwd = fwd;
+        inner.fwd_to = ports;
+        for addr in [
+            "10.0.0.53",
+            "172.16.1.2",
+            "192.168.0.1",
+            "100.64.0.1",
+            "127.0.0.1",
+            "169.254.169.254",
+            "192.0.2.1",
+            "fc00::1",
+            "fe80::1",
+            "::ffff:10.0.0.53",
+            "2002:a00:35::1",
+        ] {
+            let ip: IpAddr = addr.parse().unwrap();
+            assert!(!r.usable(ip), "learned address {addr}");
+            assert!(r.upstream_route(&must_name("external.test"), ip).is_none());
+        }
+        let forward: IpAddr = "10.0.0.53".parse().unwrap();
+        assert_eq!(
+            r.upstream_route(&must_name("corp.internal"), forward),
+            Some((5301, true))
+        );
+        assert_eq!(
+            r.upstream_route(&must_name("external.test"), "8.8.8.8".parse().unwrap()),
+            Some((53, false))
+        );
+        assert!(r.usable("2606:4700:4700::1111".parse().unwrap()));
+
+        let zone = must_name("external.test");
+        let name = must_name("ns.external.test");
+        r.deleg.put(
+            zone.clone(),
+            TYPE_NS,
+            Entry::new_positive(
+                vec![ns("external.test", "ns.external.test", 300)],
+                Vec::new(),
+                Vec::new(),
+            ),
+            300,
+        );
+        r.glue.put(
+            name,
+            TYPE_A,
+            Entry::new_positive(
+                vec![
+                    rr("ns.external.test", TYPE_A, 300, vec![10, 0, 0, 53]),
+                    rr("ns.external.test", TYPE_A, 300, vec![8, 8, 8, 8]),
+                ],
+                Vec::new(),
+                Vec::new(),
+            ),
+            300,
+        );
+        let mut rc = ReqCtx::new(CLIENT_TIMEOUT, QUERY_BUDGET);
+        assert_eq!(
+            r.server_addrs(&mut rc, &zone, 0).await,
+            vec!["8.8.8.8".parse::<IpAddr>().unwrap()]
+        );
     }
 
     #[tokio::test]
@@ -1876,7 +1996,13 @@ mod tests {
         let mut rc = ReqCtx::new(CLIENT_TIMEOUT, QUERY_BUDGET);
         let a = IpAddr::V4(Ipv4Addr::LOCALHOST);
         let m = r
-            .exchange(&mut rc, a, &must_name("www.test"), TYPE_A)
+            .exchange(
+                &mut rc,
+                a,
+                &must_name("www.test"),
+                TYPE_A,
+                &must_name("test"),
+            )
             .await
             .unwrap();
         m.an[0].data.clone()
