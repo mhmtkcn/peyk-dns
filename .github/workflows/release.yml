@@ -60,7 +60,7 @@ jobs:
           tar -xzf "$archive" -C smoke
           test "$(smoke/peyk -version)" = "peyk $version"
           test -s smoke/man/peyk.8 && test -s smoke/peyk.conf
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: archive-${{ env.PLATFORM }}
           path: peyk_*.tar.gz
@@ -112,7 +112,7 @@ jobs:
           sha256sum *.tar.gz *.deb *.rpm > SHA256SUMS
           test "$(wc -l < SHA256SUMS)" -eq 8
           sha256sum -c SHA256SUMS
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: distribution
           path: dist/*
